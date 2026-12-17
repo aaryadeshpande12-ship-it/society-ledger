@@ -316,6 +316,41 @@ try {
         ON UPDATE CURRENT_TIMESTAMP
     )`,
   )
+  await pool.execute(
+    `CREATE TABLE IF NOT EXISTS residents (
+        id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        name VARCHAR(191) NOT NULL,
+        flat VARCHAR(64) NULL,
+        monthly_due DECIMAL(12,2) NOT NULL DEFAULT 0,
+        paid_this_month DECIMAL(12,2) NOT NULL DEFAULT 0,
+        balance DECIMAL(12,2) NOT NULL DEFAULT 0,
+        \`STATUS\` VARCHAR(32) NOT NULL DEFAULT 'Overdue',
+        UNIQUE KEY residents_name_unique (name)
+    )`,
+  )
+  await pool.execute(
+    `CREATE TABLE IF NOT EXISTS maintenance (
+        id INT UNSIGNED NOT NULL PRIMARY KEY,
+        name VARCHAR(191) NOT NULL,
+        flat VARCHAR(64) NULL,
+        monthly_due DECIMAL(12,2) NOT NULL DEFAULT 0,
+        paid_this_month DECIMAL(12,2) NOT NULL DEFAULT 0,
+        balance DECIMAL(12,2) NOT NULL DEFAULT 0,
+        status VARCHAR(32) NOT NULL DEFAULT 'Overdue',
+        last_paid DATE NULL,
+        UNIQUE KEY maintenance_name_unique (name)
+    )`,
+  )
+  await pool.execute(
+    `CREATE TABLE IF NOT EXISTS receipt_book (
+        receipt_number INT UNSIGNED NOT NULL PRIMARY KEY,
+        name VARCHAR(191) NOT NULL,
+        flat_number VARCHAR(64) NULL,
+        particulars VARCHAR(255) NULL,
+        mode VARCHAR(64) NULL,
+        amount DECIMAL(12,2) NOT NULL DEFAULT 0
+    )`,
+  )
   app.listen(port, host, () => {
     console.log(`Society Ledger API listening on http://${host}:${port}`)
   })
