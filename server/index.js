@@ -1,0 +1,326 @@
+import 'dotenv/config'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import express from 'express'
+import mysql from 'mysql2/promise'
+
+const requiredEnvironment = ['DB_HOST', 'DB_USER', 'DB_NAME', 'ADMIN_LOGIN_ID', 'ADMIN_PASSWORD']
+const missingEnvironment = requiredEnvironment.filter((key) => !process.env[key]?.trim())
+
+if (missingEnvironment.length) {
+  console.error(`Missing required environment variables: ${missingEnvironment.join(', ')}`)
+  process.exit(1)
+}
+
+const databaseName = process.env.DB_NAME.trim()
+const adminLoginId = process.env.ADMIN_LOGIN_ID.trim().toLowerCase()
+const adminPassword = process.env.ADMIN_PASSWORD
+const isLoopbackDatabase = ['127.0.0.1', 'localhost', '::1'].includes(process.env.DB_HOST.toLowerCase())
+
+const pool = mysql.createPool({
+  host: process.env.DB_HOST,
+  port: Number(process.env.DB_PORT || 3306),
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD || '',
+  database: databaseName,
+  allowPublicKeyRetrieval: isLoopbackDatabase && process.env.DB_ALLOW_PUBLIC_KEY_RETRIEVAL === 'true',
+  waitForConnections: true,
+  connectionLimit: 5,
+})
+
+const readExistingAppData = async () => {
+  const [residentRows] = await pool.query(
+    `SELECT r.name, r.flat, r.monthly_due, r.paid_this_month, m.last_paid, m.flat AS maintenance_flat
+     FROM residents r
+     LEFT JOIN maintenance m ON m.name = r.name
+     ORDER BY r.name`,
+  )
+  const [maintenanceRows] = await pool.query(
+    `SELECT id, name, flat, monthly_due, paid_this_month, last_paid
+     FROM maintenance
+     ORDER BY id`,
+  )
+  const sourceResidents = residentRows.length ? residentRows : maintenanceRows
+  const residents = sourceResidents.map((resident, index) => {
+    const paidDate = resident.last_paid
+    const lastPaid = paidDate instanceof Date
+      ? paidDate.toISOString().slice(0, 10)
+      : String(paidDate || '—').slice(0, 10)
+    return {
+      id: index + 1,
+      name: resident.name,
+      unit: String(resident.flat ?? resident.maintenance_flat ?? ''),
+      phone: '',
+      due: Number(resident.monthly_due) || 0,
+      paid: Number(resident.paid_this_month) || 0,
+      lastPaid,
+    }
+  })
+
+  const [receiptRows] = await pool.query(
+    `SELECT receipt_number, name, flat_number, particulars, mode, amount
+     FROM receipt_book
+     ORDER BY receipt_number`,
+  )
+  const transactions = receiptRows.map((receipt) => {
+    const receiptNo = String(receipt.receipt_number)
+    const payerName = receipt.name || ''
+    const flatNo = String(receipt.flat_number ?? '')
+    const amount = Number(receipt.amount) || 0
+    const category = receipt.particulars || 'Maintenance'
+    return {
+      id: Number(receipt.receipt_number),
+      date: '',
+      type: 'Income',
+      category,
+      party: `${payerName} · ${flatNo}`,
+      payerName,
+      flatNo,
+      amount,
+      mode: receipt.mode || '',
+      receiptNo,
+      chargeLines: [{ name: category, amount }],
+      remark: '',
+    }
+  })
+
+  const residentProfiles = Object.fromEntries(
+    residents.map((resident) => [resident.id, {
+      email: '',
+      coOwner: '',
+      shareCertificate: '',
+      shareNumbers: '',
+      occupation: 'Self occupied',
+      tenant: null,
+    }]),
+  )
+
+  return { residents, transactions, residentProfiles, maintenanceLedger: {}, letterhead: {} }
+}
+
+const toDatabaseDate = (value) => {
+  if (!value || value === '—') return null
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10)
+}
+
+const saveAppData = async (data) => {
+  const connection = await pool.getConnection()
+  try {
+    await connection.beginTransaction()
+    await connection.execute(
+      `INSERT INTO society_app_state (id, payload)
+       VALUES (1, ?)
+       ON DUPLICATE KEY UPDATE payload = VALUES(payload)`,
+      [JSON.stringify(data)],
+    )
+
+    const [existingMaintenance] = await connection.query('SELECT id, name FROM maintenance')
+    const maintenanceIdByName = new Map(existingMaintenance.map((row) => [row.name, Number(row.id)]))
+    let nextMaintenanceId = existingMaintenance.reduce((maxId, row) => Math.max(maxId, Number(row.id)), 0) + 1
+
+    for (const resident of data.residents) {
+      if (!resident || typeof resident.name !== 'string' || !resident.name.trim()) {
+        throw new Error('Every resident must have a name before saving.')
+      }
+      const due = Number(resident.due) || 0
+      const paid = Number(resident.paid) || 0
+      const unit = String(resident.unit || '')
+      const numericFlat = /^\d+$/.test(unit) ? Number(unit) : null
+      const status = paid >= due ? 'Paid' : paid > 0 ? 'Part paid' : 'Overdue'
+      await connection.execute(
+        `INSERT INTO residents (name, flat, monthly_due, paid_this_month, balance, \`STATUS\`)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE flat = VALUES(flat), monthly_due = VALUES(monthly_due),
+           paid_this_month = VALUES(paid_this_month), balance = VALUES(balance), \`STATUS\` = VALUES(\`STATUS\`)`,
+        [resident.name.trim(), numericFlat, due, paid, Math.max(due - paid, 0), status],
+      )
+
+      const maintenanceId = maintenanceIdByName.get(resident.name) || nextMaintenanceId++
+      maintenanceIdByName.set(resident.name, maintenanceId)
+      await connection.execute(
+        `INSERT INTO maintenance (id, name, flat, monthly_due, paid_this_month, balance, status, last_paid)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE name = VALUES(name), flat = VALUES(flat),
+           monthly_due = VALUES(monthly_due), paid_this_month = VALUES(paid_this_month),
+           balance = VALUES(balance), status = VALUES(status), last_paid = VALUES(last_paid)`,
+        [maintenanceId, resident.name.trim(), unit, due, paid, Math.max(due - paid, 0), status, toDatabaseDate(resident.lastPaid)],
+      )
+    }
+
+    for (const transaction of data.transactions) {
+      if (transaction?.type !== 'Income' || !/^\d+$/.test(String(transaction.receiptNo || ''))) continue
+      const payerName = transaction.payerName || String(transaction.party || '').split(' · ')[0]
+      const flat = transaction.flatNo || String(transaction.party || '').split(' · ')[1] || ''
+      const numericFlat = /^\d+$/.test(String(flat)) ? Number(flat) : null
+      await connection.execute(
+        `INSERT INTO receipt_book (receipt_number, name, flat_number, particulars, mode, amount)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE name = VALUES(name), flat_number = VALUES(flat_number),
+           particulars = VALUES(particulars), mode = VALUES(mode), amount = VALUES(amount)`,
+        [Number(transaction.receiptNo), payerName, numericFlat, transaction.category || '', transaction.mode || '', Number(transaction.amount) || 0],
+      )
+    }
+
+    await connection.commit()
+  } catch (error) {
+    await connection.rollback()
+    throw error
+  } finally {
+    connection.release()
+  }
+}
+
+const app = express()
+const host = process.env.API_HOST || '0.0.0.0'
+const port = Number(process.env.PORT || process.env.API_PORT || 3001)
+const sessionCookieName = 'society_session'
+const sessionDurationMs = 8 * 60 * 60 * 1000
+const sessions = new Map()
+const distDirectory = resolve(dirname(fileURLToPath(import.meta.url)), '../dist')
+
+app.use(express.json({ limit: '5mb' }))
+
+const getSessionToken = (request) => {
+  const cookiePrefix = `${sessionCookieName}=`
+  const cookie = (request.headers.cookie || '').split(';').map((part) => part.trim())
+    .find((part) => part.startsWith(cookiePrefix))
+  return cookie ? cookie.slice(cookiePrefix.length) : ''
+}
+
+const hasValidSession = (request) => {
+  const now = Date.now()
+  for (const [token, expiresAt] of sessions) {
+    if (expiresAt <= now) sessions.delete(token)
+  }
+  const token = getSessionToken(request)
+  return Boolean(token && sessions.has(token))
+}
+
+const requireAuthentication = (request, response, next) => {
+  if (!hasValidSession(request)) {
+    response.status(401).json({ error: 'Please sign in to access society records.' })
+    return
+  }
+  next()
+}
+
+const credentialsMatch = (received, expected) => {
+  const receivedDigest = createHash('sha256').update(received).digest()
+  const expectedDigest = createHash('sha256').update(expected).digest()
+  return timingSafeEqual(receivedDigest, expectedDigest)
+}
+
+app.get('/api/session', (request, response) => {
+  response.json({ authenticated: hasValidSession(request) })
+})
+
+app.post('/api/login', (request, response) => {
+  const { loginId, password } = request.body || {}
+  const receivedLoginId = typeof loginId === 'string' ? loginId.trim().toLowerCase() : ''
+  const receivedPassword = typeof password === 'string' ? password : ''
+  const loginIdMatches = credentialsMatch(receivedLoginId, adminLoginId)
+  const passwordMatches = credentialsMatch(receivedPassword, adminPassword)
+
+  if (!loginIdMatches || !passwordMatches) {
+    response.status(401).json({ error: 'The login ID or password is incorrect.' })
+    return
+  }
+
+  const token = randomBytes(32).toString('hex')
+  sessions.set(token, Date.now() + sessionDurationMs)
+  response.setHeader(
+    'Set-Cookie',
+    `${sessionCookieName}=${token}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${sessionDurationMs / 1000}`,
+  )
+  response.json({ authenticated: true })
+})
+
+app.post('/api/logout', (request, response) => {
+  const token = getSessionToken(request)
+  if (token) sessions.delete(token)
+  response.setHeader(
+    'Set-Cookie',
+    `${sessionCookieName}=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0`,
+  )
+  response.json({ loggedOut: true })
+})
+
+app.get('/api/health', async (_request, response, next) => {
+  try {
+    await pool.query('SELECT 1')
+    response.json({ status: 'ok' })
+  } catch (error) {
+    next(error)
+  }
+})
+
+app.get('/api/state', requireAuthentication, async (_request, response, next) => {
+  try {
+    const [rows] = await pool.execute('SELECT payload FROM society_app_state WHERE id = 1')
+    let payload = rows[0]?.payload ?? null
+    if (payload == null) {
+      const importedState = await readExistingAppData()
+      await saveAppData(importedState)
+      payload = importedState
+    }
+    response.json({ state: typeof payload === 'string' ? JSON.parse(payload) : payload })
+  } catch (error) {
+    next(error)
+  }
+})
+
+app.put('/api/state', requireAuthentication, async (request, response, next) => {
+  const { residents, transactions, residentProfiles, maintenanceLedger, letterhead } = request.body || {}
+  if (
+    !Array.isArray(residents)
+    || !Array.isArray(transactions)
+    || !residentProfiles || typeof residentProfiles !== 'object' || Array.isArray(residentProfiles)
+    || !maintenanceLedger || typeof maintenanceLedger !== 'object'
+    || !letterhead || typeof letterhead !== 'object' || Array.isArray(letterhead)
+  ) {
+    response.status(400).json({ error: 'Invalid application state.' })
+    return
+  }
+
+  try {
+    await saveAppData({ residents, transactions, residentProfiles, maintenanceLedger, letterhead })
+    response.json({ saved: true })
+  } catch (error) {
+    next(error)
+  }
+})
+
+app.use(express.static(distDirectory))
+app.use((request, response, next) => {
+  if (request.method === 'GET' && request.accepts('html')) {
+    response.sendFile(resolve(distDirectory, 'index.html'))
+    return
+  }
+  next()
+})
+
+app.use((error, _request, response, _next) => {
+  console.error('MySQL API request failed:', error.message)
+  response.status(500).json({ error: 'The MySQL database request failed. Check the API logs and database connection.' })
+})
+
+try {
+  await pool.query('SELECT 1')
+  await pool.execute(
+    `CREATE TABLE IF NOT EXISTS society_app_state (
+      id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+      payload JSON NOT NULL,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ON UPDATE CURRENT_TIMESTAMP
+    )`,
+  )
+  app.listen(port, host, () => {
+    console.log(`Society Ledger API listening on http://${host}:${port}`)
+  })
+} catch (error) {
+  console.error('Could not start the API. Check the MySQL service, database, and credentials:', error.message)
+  await pool.end()
+  process.exit(1)
+}
