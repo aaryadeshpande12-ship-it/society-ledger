@@ -1,5 +1,5 @@
 import 'dotenv/config'
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import express from 'express'
@@ -173,11 +173,14 @@ const saveAppData = async (data) => {
 }
 
 const app = express()
+app.set('trust proxy', 1)
 const host = process.env.API_HOST || '0.0.0.0'
 const port = Number(process.env.PORT || process.env.API_PORT || 3001)
 const sessionCookieName = 'society_session'
-const sessionDurationMs = 8 * 60 * 60 * 1000
-const sessions = new Map()
+const sessionDurationSeconds = 100 * 365 * 24 * 60 * 60
+const sessionSecret = createHash('sha256')
+  .update(process.env.SESSION_SECRET || `${adminLoginId}:${adminPassword}`)
+  .digest()
 const distDirectory = resolve(dirname(fileURLToPath(import.meta.url)), '../dist')
 
 app.use(express.json({ limit: '5mb' }))
@@ -190,13 +193,42 @@ const getSessionToken = (request) => {
 }
 
 const hasValidSession = (request) => {
-  const now = Date.now()
-  for (const [token, expiresAt] of sessions) {
-    if (expiresAt <= now) sessions.delete(token)
-  }
   const token = getSessionToken(request)
-  return Boolean(token && sessions.has(token))
+  if (!token) return false
+
+  const [payloadPart, signaturePart, ...extra] = token.split('.')
+  if (!payloadPart || !signaturePart || extra.length) return false
+
+  const expectedSignature = createHmac('sha256', sessionSecret).update(payloadPart).digest()
+  let providedSignature
+  try {
+    providedSignature = Buffer.from(signaturePart, 'base64url')
+  } catch {
+    return false
+  }
+  if (providedSignature.length !== expectedSignature.length
+    || !timingSafeEqual(providedSignature, expectedSignature)) return false
+
+  try {
+    const payload = JSON.parse(Buffer.from(payloadPart, 'base64url').toString('utf8'))
+    return payload.loginId === adminLoginId
+  } catch {
+    return false
+  }
 }
+
+const createSessionToken = () => {
+  const payloadPart = Buffer.from(JSON.stringify({ loginId: adminLoginId }), 'utf8').toString('base64url')
+  const signature = createHmac('sha256', sessionSecret).update(payloadPart).digest('base64url')
+  return `${payloadPart}.${signature}`
+}
+
+const isHttpsRequest = (request) => request.secure
+  || String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https'
+
+const sessionCookieAttributes = (request) => (
+  `HttpOnly; SameSite=Strict; Path=/api; Max-Age=${sessionDurationSeconds}${isHttpsRequest(request) ? '; Secure' : ''}`
+)
 
 const requireAuthentication = (request, response, next) => {
   if (!hasValidSession(request)) {
@@ -228,21 +260,18 @@ app.post('/api/login', (request, response) => {
     return
   }
 
-  const token = randomBytes(32).toString('hex')
-  sessions.set(token, Date.now() + sessionDurationMs)
+  const token = createSessionToken()
   response.setHeader(
     'Set-Cookie',
-    `${sessionCookieName}=${token}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${sessionDurationMs / 1000}`,
+    `${sessionCookieName}=${token}; ${sessionCookieAttributes(request)}`,
   )
   response.json({ authenticated: true })
 })
 
 app.post('/api/logout', (request, response) => {
-  const token = getSessionToken(request)
-  if (token) sessions.delete(token)
   response.setHeader(
     'Set-Cookie',
-    `${sessionCookieName}=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0`,
+    `${sessionCookieName}=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0${isHttpsRequest(request) ? '; Secure' : ''}`,
   )
   response.json({ loggedOut: true })
 })
