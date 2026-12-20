@@ -249,7 +249,7 @@ const writeAppData = async (data) => {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   })
-  const result = await response.json()
+  const result = await readApiJson(response)
   if (!response.ok) throw new Error(result.error || 'Could not save data to MySQL.')
 }
 
@@ -384,7 +384,7 @@ function App() {
     const restoreSession = async () => {
       try {
         const response = await fetch('/api/session')
-        const result = await response.json()
+        const result = await readApiJson(response)
         if (!response.ok) throw new Error(result.error || 'Could not verify the sign-in session.')
         if (active) {
           setSessionError('')
@@ -404,7 +404,7 @@ function App() {
     const connect = async () => {
       try {
         const response = await fetch('/api/state')
-        const result = await response.json()
+        const result = await readApiJson(response)
         if (!response.ok) throw new Error(result.error || 'Could not load data from MySQL.')
         if (result.state) setData(normalizeAppData(result.state))
         else await writeAppData(localDataRef.current)
@@ -460,7 +460,7 @@ function App() {
   const signOut = async () => {
     try {
       const response = await fetch('/api/logout', { method: 'POST' })
-      const result = await response.json()
+      const result = await readApiJson(response)
       if (!response.ok) throw new Error(result.error || 'Could not sign out.')
       setIsSignedIn(false)
     } catch (error) {
@@ -765,7 +765,7 @@ function ChangePasswordModal({ onClose, onChanged }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ currentPassword, newPassword }),
       })
-      const result = await response.json()
+      const result = await readApiJson(response)
       if (!response.ok) throw new Error(result.error || 'Could not change password.')
       onChanged()
     } catch (changeError) {
