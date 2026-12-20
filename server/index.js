@@ -5,17 +5,21 @@ import { fileURLToPath } from 'node:url'
 import express from 'express'
 import mysql from 'mysql2/promise'
 
+const isMainModule = process.argv[1]
+  && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 const requiredEnvironment = ['DB_HOST', 'DB_USER', 'DB_NAME', 'ADMIN_LOGIN_ID', 'ADMIN_PASSWORD']
 const missingEnvironment = requiredEnvironment.filter((key) => !process.env[key]?.trim())
 
 if (missingEnvironment.length) {
   console.error(`Missing required environment variables: ${missingEnvironment.join(', ')}`)
-  process.exit(1)
+  if (isMainModule) process.exit(1)
+  throw new Error(`Missing required environment variables: ${missingEnvironment.join(', ')}`)
 }
 
 const databaseName = process.env.DB_NAME.trim()
 const adminLoginId = process.env.ADMIN_LOGIN_ID.trim().toLowerCase()
 const adminPassword = process.env.ADMIN_PASSWORD
+let adminPasswordHash = createHash('sha256').update(adminPassword).digest('hex')
 const isLoopbackDatabase = ['127.0.0.1', 'localhost', '::1'].includes(process.env.DB_HOST.toLowerCase())
 
 const pool = mysql.createPool({
@@ -177,7 +181,6 @@ app.set('trust proxy', 1)
 const host = process.env.API_HOST || '0.0.0.0'
 const port = Number(process.env.PORT || process.env.API_PORT || 3001)
 const sessionCookieName = 'society_session'
-const sessionDurationSeconds = 100 * 365 * 24 * 60 * 60
 const sessionSecret = createHash('sha256')
   .update(process.env.SESSION_SECRET || `${adminLoginId}:${adminPassword}`)
   .digest()
@@ -227,7 +230,7 @@ const isHttpsRequest = (request) => request.secure
   || String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https'
 
 const sessionCookieAttributes = (request) => (
-  `HttpOnly; SameSite=Strict; Path=/api; Max-Age=${sessionDurationSeconds}${isHttpsRequest(request) ? '; Secure' : ''}`
+  `HttpOnly; SameSite=Strict; Path=/api${isHttpsRequest(request) ? '; Secure' : ''}`
 )
 
 const requireAuthentication = (request, response, next) => {
@@ -244,6 +247,18 @@ const credentialsMatch = (received, expected) => {
   return timingSafeEqual(receivedDigest, expectedDigest)
 }
 
+const passwordMatchesHash = (received, expectedHash) => {
+  const receivedHash = createHash('sha256').update(received).digest()
+  let expectedDigest
+  try {
+    expectedDigest = Buffer.from(expectedHash, 'hex')
+  } catch {
+    return false
+  }
+  return receivedHash.length === expectedDigest.length
+    && timingSafeEqual(receivedHash, expectedDigest)
+}
+
 app.get('/api/session', (request, response) => {
   response.json({ authenticated: hasValidSession(request) })
 })
@@ -253,7 +268,7 @@ app.post('/api/login', (request, response) => {
   const receivedLoginId = typeof loginId === 'string' ? loginId.trim().toLowerCase() : ''
   const receivedPassword = typeof password === 'string' ? password : ''
   const loginIdMatches = credentialsMatch(receivedLoginId, adminLoginId)
-  const passwordMatches = credentialsMatch(receivedPassword, adminPassword)
+  const passwordMatches = passwordMatchesHash(receivedPassword, adminPasswordHash)
 
   if (!loginIdMatches || !passwordMatches) {
     response.status(401).json({ error: 'The login ID or password is incorrect.' })
@@ -266,6 +281,38 @@ app.post('/api/login', (request, response) => {
     `${sessionCookieName}=${token}; ${sessionCookieAttributes(request)}`,
   )
   response.json({ authenticated: true })
+})
+
+app.post('/api/change-password', requireAuthentication, async (request, response, next) => {
+  const { currentPassword, newPassword } = request.body || {}
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
+    response.status(400).json({ error: 'Current password and new password are required.' })
+    return
+  }
+  if (!passwordMatchesHash(currentPassword, adminPasswordHash)) {
+    response.status(401).json({ error: 'The current password is incorrect.' })
+    return
+  }
+  if (newPassword.length < 8) {
+    response.status(400).json({ error: 'The new password must be at least 8 characters.' })
+    return
+  }
+  if (newPassword === currentPassword) {
+    response.status(400).json({ error: 'The new password must be different from the current password.' })
+    return
+  }
+
+  try {
+    const nextPasswordHash = createHash('sha256').update(newPassword).digest('hex')
+    await pool.execute(
+      'UPDATE society_credentials SET password_hash = ? WHERE id = 1',
+      [nextPasswordHash],
+    )
+    adminPasswordHash = nextPasswordHash
+    response.json({ changed: true })
+  } catch (error) {
+    next(error)
+  }
 })
 
 app.post('/api/logout', (request, response) => {
@@ -321,6 +368,12 @@ app.put('/api/state', requireAuthentication, async (request, response, next) => 
   }
 })
 
+app.use('/api', (request, response) => {
+  response.status(404).json({
+    error: `API route not found: ${request.method} ${request.originalUrl}`,
+  })
+})
+
 app.use(express.static(distDirectory))
 app.use((request, response, next) => {
   if (request.method === 'GET' && request.accepts('html')) {
@@ -345,6 +398,24 @@ try {
         ON UPDATE CURRENT_TIMESTAMP
     )`,
   )
+  await pool.execute(
+    `CREATE TABLE IF NOT EXISTS society_credentials (
+      id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+      password_hash CHAR(64) NOT NULL,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ON UPDATE CURRENT_TIMESTAMP
+    )`,
+  )
+  await pool.execute(
+    'INSERT IGNORE INTO society_credentials (id, password_hash) VALUES (1, ?)',
+    [adminPasswordHash],
+  )
+  const [credentialRows] = await pool.execute(
+    'SELECT password_hash FROM society_credentials WHERE id = 1',
+  )
+  if (credentialRows[0]?.password_hash) {
+    adminPasswordHash = String(credentialRows[0].password_hash)
+  }
   await pool.execute(
     `CREATE TABLE IF NOT EXISTS residents (
         id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -380,11 +451,16 @@ try {
         amount DECIMAL(12,2) NOT NULL DEFAULT 0
     )`,
   )
-  app.listen(port, host, () => {
-    console.log(`Society Ledger API listening on http://${host}:${port}`)
-  })
+  if (isMainModule) {
+    app.listen(port, host, () => {
+      console.log(`Society Ledger API listening on http://${host}:${port}`)
+    })
+  }
 } catch (error) {
   console.error('Could not start the API. Check the MySQL service, database, and credentials:', error.message)
   await pool.end()
-  process.exit(1)
+  if (isMainModule) process.exit(1)
+  throw error
 }
+
+export default app
