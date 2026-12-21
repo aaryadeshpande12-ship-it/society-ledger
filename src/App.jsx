@@ -3,12 +3,25 @@ import societyLogoData from './assets/society-logo.png?inline'
 
 const storageKey = 'society-ledger-v1'
 const letterheadStorageKey = 'society-letterhead-v1'
+const apiUrl = (path) => {
+  const apiBase = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '')
+  if (apiBase) return `${apiBase}${path}`
+  if (typeof window !== 'undefined' && window.location.hostname.endsWith('.github.io')) {
+    throw new Error('The society API URL is not configured for GitHub Pages.')
+  }
+  return path
+}
 const readApiJson = async (response) => {
   const text = await response.text()
   if (!text) return {}
   try {
     return JSON.parse(text)
   } catch {
+    if (/^\s*<!doctype html/i.test(text) || /^\s*<html/i.test(text)) {
+      throw new Error(
+        'The API returned HTML instead of JSON. GitHub Pages cannot run the society API directly; configure VITE_API_URL to the hosted backend.',
+      )
+    }
     const preview = text.replace(/\s+/g, ' ').trim().slice(0, 160)
     throw new Error(
       preview
@@ -244,8 +257,9 @@ const loadData = () => {
 }
 
 const writeAppData = async (data) => {
-  const response = await fetch('/api/state', {
+  const response = await fetch(apiUrl('/api/state'), {
     method: 'PUT',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   })
@@ -302,8 +316,9 @@ function LoginPage({ onAuthenticated, sessionError }) {
     setIsSubmitting(true)
     const formData = new FormData(event.currentTarget)
     try {
-      const response = await fetch('/api/login', {
+      const response = await fetch(apiUrl('/api/login'), {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           loginId: formData.get('loginId'),
@@ -375,7 +390,7 @@ function App() {
     let active = true
     const restoreSession = async () => {
       try {
-        const response = await fetch('/api/session')
+        const response = await fetch(apiUrl('/api/session'), { credentials: 'include' })
         const result = await readApiJson(response)
         if (!response.ok) throw new Error(result.error || 'Could not verify the sign-in session.')
         if (active) {
@@ -395,7 +410,7 @@ function App() {
     let active = true
     const connect = async () => {
       try {
-        const response = await fetch('/api/state')
+        const response = await fetch(apiUrl('/api/state'), { credentials: 'include' })
         const result = await readApiJson(response)
         if (!response.ok) throw new Error(result.error || 'Could not load data from MySQL.')
         if (result.state) setData(normalizeAppData(result.state))
@@ -451,7 +466,7 @@ function App() {
 
   const signOut = async () => {
     try {
-      const response = await fetch('/api/logout', { method: 'POST' })
+      const response = await fetch(apiUrl('/api/logout'), { method: 'POST', credentials: 'include' })
       const result = await readApiJson(response)
       if (!response.ok) throw new Error(result.error || 'Could not sign out.')
       setIsSignedIn(false)

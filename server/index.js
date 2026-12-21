@@ -186,6 +186,29 @@ const distDirectory = resolve(dirname(fileURLToPath(import.meta.url)), '../dist'
 
 app.use(express.json({ limit: '5mb' }))
 
+const allowedOrigin = process.env.CORS_ALLOWED_ORIGIN?.trim()
+app.use('/api', (request, response, next) => {
+  if (!allowedOrigin) {
+    next()
+    return
+  }
+
+  response.setHeader('Access-Control-Allow-Origin', allowedOrigin)
+  response.setHeader('Vary', 'Origin')
+  response.setHeader('Access-Control-Allow-Credentials', 'true')
+  response.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+  response.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,OPTIONS')
+  if (request.method === 'OPTIONS') {
+    response.sendStatus(204)
+    return
+  }
+  if (request.headers.origin && request.headers.origin !== allowedOrigin) {
+    response.status(403).json({ error: 'This origin is not allowed.' })
+    return
+  }
+  next()
+})
+
 const getSessionToken = (request) => {
   const cookiePrefix = `${sessionCookieName}=`
   const cookie = (request.headers.cookie || '').split(';').map((part) => part.trim())
@@ -227,9 +250,21 @@ const createSessionToken = () => {
 const isHttpsRequest = (request) => request.secure
   || String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https'
 
-const sessionCookieAttributes = (request) => (
-  `HttpOnly; SameSite=Strict; Path=/api${isHttpsRequest(request) ? '; Secure' : ''}`
-)
+const sessionCookieAttributes = (request) => {
+  const origin = String(request.headers.origin || '').trim()
+  const requestHost = request.get('host') || ''
+  let originHost = ''
+  try {
+    originHost = new URL(origin).host
+  } catch {
+    originHost = ''
+  }
+  const crossOrigin = Boolean(allowedOrigin && origin && originHost !== requestHost)
+  if (crossOrigin) {
+    return 'HttpOnly; SameSite=None; Secure; Path=/api'
+  }
+  return `HttpOnly; SameSite=Strict; Path=/api${isHttpsRequest(request) ? '; Secure' : ''}`
+}
 
 const requireAuthentication = (request, response, next) => {
   if (!hasValidSession(request)) {
