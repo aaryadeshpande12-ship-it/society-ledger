@@ -12,8 +12,17 @@ For the existing `ujjwal_terrace` database, the API imports residents from `resi
 
 The API is bound to `127.0.0.1` by default. The frontend connects through Vite's `/api` proxy; MySQL credentials stay on the backend and are never sent to the browser. The browser's previous local data is not removed.
 
+### GitHub Pages with a hosted API
+
+GitHub Pages cannot run this project's Express/MySQL backend. Host the backend separately (for example on Railway), set `CORS_ALLOWED_ORIGIN` on it to the exact GitHub Pages URL, and set the GitHub repository Actions variable `VITE_API_URL` to the backend base URL. For example:
+
+- `CORS_ALLOWED_ORIGIN=https://owner.github.io`
+- `VITE_API_URL=https://your-api.example.com`
+
+The backend must use HTTPS for cross-origin login cookies. The GitHub Pages workflow passes `VITE_API_URL` into the frontend build.
+
 Maintenance is due through the 11th. Starting on the 12th, an unpaid resident receives a one-time ₹100 late fee, shown beside their name and preselected as “Penal Interest on Arrears” in the receipt. It remains outstanding until a receipt records payment of that line. The Maintenance page's debit and credit columns include the fee in the resident's balance.
 
 Resident profiles include a co-owner phone number. Monthly maintenance ledger debit details start blank for manual entry; saved entries are retained when editing, and empty rows can be left blank.
 
-The app-state row also stores app fields that do not fit the existing relational tables. Sign-in requires `ADMIN_LOGIN_ID` and `ADMIN_PASSWORD` from the private `.env` file; the state API is protected by an HTTP-only, eight-hour local session. Do not reuse the `.env` credentials elsewhere. This single-user local-development setup is not intended for concurrent users or production deployment.
+The app-state row also stores app fields that do not fit the existing relational tables. Sign-in requires `ADMIN_LOGIN_ID` from the private `.env` file and does not require a sign-in password; the state API is protected by an HTTP-only local session with no time-based expiry. The session remains until the browser ends it, the user signs out, or the configured login ID/session secret changes. This single-user local-development setup is not intended for concurrent users or production deployment.

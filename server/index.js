@@ -1,21 +1,23 @@
 import 'dotenv/config'
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import express from 'express'
 import mysql from 'mysql2/promise'
 
-const requiredEnvironment = ['DB_HOST', 'DB_USER', 'DB_NAME', 'ADMIN_LOGIN_ID', 'ADMIN_PASSWORD']
+const isMainModule = process.argv[1]
+  && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+const requiredEnvironment = ['DB_HOST', 'DB_USER', 'DB_NAME', 'ADMIN_LOGIN_ID']
 const missingEnvironment = requiredEnvironment.filter((key) => !process.env[key]?.trim())
 
 if (missingEnvironment.length) {
   console.error(`Missing required environment variables: ${missingEnvironment.join(', ')}`)
-  process.exit(1)
+  if (isMainModule) process.exit(1)
+  throw new Error(`Missing required environment variables: ${missingEnvironment.join(', ')}`)
 }
 
 const databaseName = process.env.DB_NAME.trim()
 const adminLoginId = process.env.ADMIN_LOGIN_ID.trim().toLowerCase()
-const adminPassword = process.env.ADMIN_PASSWORD
 const isLoopbackDatabase = ['127.0.0.1', 'localhost', '::1'].includes(process.env.DB_HOST.toLowerCase())
 
 const pool = mysql.createPool({
@@ -173,14 +175,39 @@ const saveAppData = async (data) => {
 }
 
 const app = express()
+app.set('trust proxy', 1)
 const host = process.env.API_HOST || '0.0.0.0'
 const port = Number(process.env.PORT || process.env.API_PORT || 3001)
 const sessionCookieName = 'society_session'
-const sessionDurationMs = 8 * 60 * 60 * 1000
-const sessions = new Map()
+const sessionSecret = createHash('sha256')
+  .update(process.env.SESSION_SECRET || adminLoginId)
+  .digest()
 const distDirectory = resolve(dirname(fileURLToPath(import.meta.url)), '../dist')
 
 app.use(express.json({ limit: '5mb' }))
+
+const allowedOrigin = process.env.CORS_ALLOWED_ORIGIN?.trim()
+app.use('/api', (request, response, next) => {
+  if (!allowedOrigin) {
+    next()
+    return
+  }
+
+  response.setHeader('Access-Control-Allow-Origin', allowedOrigin)
+  response.setHeader('Vary', 'Origin')
+  response.setHeader('Access-Control-Allow-Credentials', 'true')
+  response.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+  response.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,OPTIONS')
+  if (request.method === 'OPTIONS') {
+    response.sendStatus(204)
+    return
+  }
+  if (request.headers.origin && request.headers.origin !== allowedOrigin) {
+    response.status(403).json({ error: 'This origin is not allowed.' })
+    return
+  }
+  next()
+})
 
 const getSessionToken = (request) => {
   const cookiePrefix = `${sessionCookieName}=`
@@ -190,12 +217,53 @@ const getSessionToken = (request) => {
 }
 
 const hasValidSession = (request) => {
-  const now = Date.now()
-  for (const [token, expiresAt] of sessions) {
-    if (expiresAt <= now) sessions.delete(token)
-  }
   const token = getSessionToken(request)
-  return Boolean(token && sessions.has(token))
+  if (!token) return false
+
+  const [payloadPart, signaturePart, ...extra] = token.split('.')
+  if (!payloadPart || !signaturePart || extra.length) return false
+
+  const expectedSignature = createHmac('sha256', sessionSecret).update(payloadPart).digest()
+  let providedSignature
+  try {
+    providedSignature = Buffer.from(signaturePart, 'base64url')
+  } catch {
+    return false
+  }
+  if (providedSignature.length !== expectedSignature.length
+    || !timingSafeEqual(providedSignature, expectedSignature)) return false
+
+  try {
+    const payload = JSON.parse(Buffer.from(payloadPart, 'base64url').toString('utf8'))
+    return payload.loginId === adminLoginId
+  } catch {
+    return false
+  }
+}
+
+const createSessionToken = () => {
+  const payloadPart = Buffer.from(JSON.stringify({ loginId: adminLoginId }), 'utf8').toString('base64url')
+  const signature = createHmac('sha256', sessionSecret).update(payloadPart).digest('base64url')
+  return `${payloadPart}.${signature}`
+}
+
+const isHttpsRequest = (request) => request.secure
+  || String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https'
+
+const sessionCookieAttributes = (request) => {
+  const origin = String(request.headers.origin || '').trim()
+  const requestHost = request.get('host') || ''
+  let originHost = ''
+  try {
+    originHost = new URL(origin).host
+  } catch {
+    originHost = ''
+  }
+  const crossOrigin = Boolean(allowedOrigin && origin && originHost !== requestHost)
+  if (crossOrigin) {
+    return 'HttpOnly; SameSite=None; Secure; Path=/api'
+  }
+  return `HttpOnly; SameSite=Strict; Path=/api${isHttpsRequest(request) ? '; Secure' : ''}`
 }
 
 const requireAuthentication = (request, response, next) => {
@@ -217,32 +285,27 @@ app.get('/api/session', (request, response) => {
 })
 
 app.post('/api/login', (request, response) => {
-  const { loginId, password } = request.body || {}
+  const { loginId } = request.body || {}
   const receivedLoginId = typeof loginId === 'string' ? loginId.trim().toLowerCase() : ''
-  const receivedPassword = typeof password === 'string' ? password : ''
   const loginIdMatches = credentialsMatch(receivedLoginId, adminLoginId)
-  const passwordMatches = credentialsMatch(receivedPassword, adminPassword)
 
-  if (!loginIdMatches || !passwordMatches) {
-    response.status(401).json({ error: 'The login ID or password is incorrect.' })
+  if (!loginIdMatches) {
+    response.status(401).json({ error: 'The login ID is incorrect.' })
     return
   }
 
-  const token = randomBytes(32).toString('hex')
-  sessions.set(token, Date.now() + sessionDurationMs)
+  const token = createSessionToken()
   response.setHeader(
     'Set-Cookie',
-    `${sessionCookieName}=${token}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${sessionDurationMs / 1000}`,
+    `${sessionCookieName}=${token}; ${sessionCookieAttributes(request)}`,
   )
   response.json({ authenticated: true })
 })
 
 app.post('/api/logout', (request, response) => {
-  const token = getSessionToken(request)
-  if (token) sessions.delete(token)
   response.setHeader(
     'Set-Cookie',
-    `${sessionCookieName}=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0`,
+    `${sessionCookieName}=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0${isHttpsRequest(request) ? '; Secure' : ''}`,
   )
   response.json({ loggedOut: true })
 })
@@ -292,6 +355,12 @@ app.put('/api/state', requireAuthentication, async (request, response, next) => 
   }
 })
 
+app.use('/api', (request, response) => {
+  response.status(404).json({
+    error: `API route not found: ${request.method} ${request.originalUrl}`,
+  })
+})
+
 app.use(express.static(distDirectory))
 app.use((request, response, next) => {
   if (request.method === 'GET' && request.accepts('html')) {
@@ -316,11 +385,51 @@ try {
         ON UPDATE CURRENT_TIMESTAMP
     )`,
   )
-  app.listen(port, host, () => {
-    console.log(`Society Ledger API listening on http://${host}:${port}`)
-  })
+  await pool.execute(
+    `CREATE TABLE IF NOT EXISTS residents (
+        id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        name VARCHAR(191) NOT NULL,
+        flat VARCHAR(64) NULL,
+        monthly_due DECIMAL(12,2) NOT NULL DEFAULT 0,
+        paid_this_month DECIMAL(12,2) NOT NULL DEFAULT 0,
+        balance DECIMAL(12,2) NOT NULL DEFAULT 0,
+        \`STATUS\` VARCHAR(32) NOT NULL DEFAULT 'Overdue',
+        UNIQUE KEY residents_name_unique (name)
+    )`,
+  )
+  await pool.execute(
+    `CREATE TABLE IF NOT EXISTS maintenance (
+        id INT UNSIGNED NOT NULL PRIMARY KEY,
+        name VARCHAR(191) NOT NULL,
+        flat VARCHAR(64) NULL,
+        monthly_due DECIMAL(12,2) NOT NULL DEFAULT 0,
+        paid_this_month DECIMAL(12,2) NOT NULL DEFAULT 0,
+        balance DECIMAL(12,2) NOT NULL DEFAULT 0,
+        status VARCHAR(32) NOT NULL DEFAULT 'Overdue',
+        last_paid DATE NULL,
+        UNIQUE KEY maintenance_name_unique (name)
+    )`,
+  )
+  await pool.execute(
+    `CREATE TABLE IF NOT EXISTS receipt_book (
+        receipt_number INT UNSIGNED NOT NULL PRIMARY KEY,
+        name VARCHAR(191) NOT NULL,
+        flat_number VARCHAR(64) NULL,
+        particulars VARCHAR(255) NULL,
+        mode VARCHAR(64) NULL,
+        amount DECIMAL(12,2) NOT NULL DEFAULT 0
+    )`,
+  )
+  if (isMainModule) {
+    app.listen(port, host, () => {
+      console.log(`Society Ledger API listening on http://${host}:${port}`)
+    })
+  }
 } catch (error) {
   console.error('Could not start the API. Check the MySQL service, database, and credentials:', error.message)
   await pool.end()
-  process.exit(1)
+  if (isMainModule) process.exit(1)
+  throw error
 }
+
+export default app

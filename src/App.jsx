@@ -3,6 +3,35 @@ import societyLogoData from './assets/society-logo.png?inline'
 
 const storageKey = 'society-ledger-v1'
 const letterheadStorageKey = 'society-letterhead-v1'
+const hasApiBackend = Boolean((import.meta.env.VITE_API_URL || '').trim())
+  || (typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname))
+const apiUrl = (path) => {
+  const apiBase = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '')
+  if (apiBase) return `${apiBase}${path}`
+  if (!hasApiBackend) {
+    throw new Error('The society API is not configured for this static deployment.')
+  }
+  return path
+}
+const readApiJson = async (response) => {
+  const text = await response.text()
+  if (!text) return {}
+  try {
+    return JSON.parse(text)
+  } catch {
+    if (/^\s*<!doctype html/i.test(text) || /^\s*<html/i.test(text)) {
+      throw new Error(
+        'The API returned HTML instead of JSON. GitHub Pages cannot run the society API directly; configure VITE_API_URL to the hosted backend.',
+      )
+    }
+    const preview = text.replace(/\s+/g, ' ').trim().slice(0, 160)
+    throw new Error(
+      preview
+        ? `The server returned a non-JSON response (${response.status}): ${preview}`
+        : `The server returned a non-JSON response (${response.status}).`,
+    )
+  }
+}
 const defaultLetterhead = {
   societyName: 'UJJWAL TERRACES “H” CO-OPERATIVE HOUSING SOCIETY LTD.',
   reference: '',
@@ -230,12 +259,14 @@ const loadData = () => {
 }
 
 const writeAppData = async (data) => {
-  const response = await fetch('/api/state', {
+  if (!hasApiBackend) return
+  const response = await fetch(apiUrl('/api/state'), {
     method: 'PUT',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   })
-  const result = await response.json()
+  const result = await readApiJson(response)
   if (!response.ok) throw new Error(result.error || 'Could not save data to MySQL.')
 }
 
@@ -280,7 +311,6 @@ function Modal({ title, children, onClose, wide = false }) {
 }
 
 function LoginPage({ onAuthenticated, sessionError }) {
-  const [showPassword, setShowPassword] = useState(false)
   const [loginError, setLoginError] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
   const submitLogin = async (event) => {
@@ -289,15 +319,20 @@ function LoginPage({ onAuthenticated, sessionError }) {
     setIsSubmitting(true)
     const formData = new FormData(event.currentTarget)
     try {
-      const response = await fetch('/api/login', {
+      if (!hasApiBackend) {
+        sessionStorage.setItem('society-static-session', 'true')
+        onAuthenticated()
+        return
+      }
+      const response = await fetch(apiUrl('/api/login'), {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           loginId: formData.get('loginId'),
-          password: formData.get('password'),
         }),
       })
-      const result = await response.json()
+      const result = await readApiJson(response)
       if (!response.ok) throw new Error(result.error || 'Could not sign in.')
       onAuthenticated()
     } catch (error) {
@@ -320,16 +355,10 @@ function LoginPage({ onAuthenticated, sessionError }) {
           <p className="login-intro">Sign in to manage society records and payments.</p>
           <form className="login-form" onSubmit={submitLogin}>
             <label>Email address<input type="email" name="loginId" autoComplete="username" defaultValue="h.ujwalterraces@gmail.com" readOnly required /></label>
-            <label>Password
-              <span className="password-field">
-                <input type={showPassword ? 'text' : 'password'} name="password" autoComplete="current-password" placeholder="Enter your password" required />
-                <button type="button" onClick={() => setShowPassword((visible) => !visible)}>{showPassword ? 'Hide' : 'Show'}</button>
-              </span>
-            </label>
             {(sessionError || loginError) && <p className="form-error" role="alert">{loginError || sessionError}</p>}
             <button type="submit" className="button button-primary login-submit" disabled={isSubmitting}>{isSubmitting ? 'Signing in…' : 'Sign in'}</button>
           </form>
-          <p className="login-demo-note">Sign-in is verified by the society API. Sessions expire after eight hours.</p>
+          <p className="login-demo-note">Sign-in is verified by the society API.</p>
         </div>
         <footer className="login-footer">Ujjwal Terraces · Society management</footer>
       </section>
@@ -368,9 +397,13 @@ function App() {
   useEffect(() => {
     let active = true
     const restoreSession = async () => {
+      if (!hasApiBackend) {
+        if (active && sessionStorage.getItem('society-static-session') === 'true') setIsSignedIn(true)
+        return
+      }
       try {
-        const response = await fetch('/api/session')
-        const result = await response.json()
+        const response = await fetch(apiUrl('/api/session'), { credentials: 'include' })
+        const result = await readApiJson(response)
         if (!response.ok) throw new Error(result.error || 'Could not verify the sign-in session.')
         if (active) {
           setSessionError('')
@@ -388,9 +421,14 @@ function App() {
     if (!isSignedIn) return undefined
     let active = true
     const connect = async () => {
+      if (!hasApiBackend) {
+        setDatabaseError('')
+        setDatabaseStatus('ready')
+        return undefined
+      }
       try {
-        const response = await fetch('/api/state')
-        const result = await response.json()
+        const response = await fetch(apiUrl('/api/state'), { credentials: 'include' })
+        const result = await readApiJson(response)
         if (!response.ok) throw new Error(result.error || 'Could not load data from MySQL.')
         if (result.state) setData(normalizeAppData(result.state))
         else await writeAppData(localDataRef.current)
@@ -444,9 +482,14 @@ function App() {
   }
 
   const signOut = async () => {
+    if (!hasApiBackend) {
+      sessionStorage.removeItem('society-static-session')
+      setIsSignedIn(false)
+      return
+    }
     try {
-      const response = await fetch('/api/logout', { method: 'POST' })
-      const result = await response.json()
+      const response = await fetch(apiUrl('/api/logout'), { method: 'POST', credentials: 'include' })
+      const result = await readApiJson(response)
       if (!response.ok) throw new Error(result.error || 'Could not sign out.')
       setIsSignedIn(false)
     } catch (error) {
@@ -644,8 +687,6 @@ function App() {
         <nav>
           <p className="nav-label">WORKSPACE</p>
           {nav.map(([label, icon]) => <button key={label} className={page === label ? 'nav-item active' : 'nav-item'} onClick={() => { setPage(label); setMenuOpen(false) }}><Icon name={icon} /><span>{label}</span></button>)}
-          <p className="nav-label nav-spacer">SETTINGS</p>
-          <button className="nav-item" onClick={() => setToast('Settings will be available with the multi-user version.')}><Icon name="settings" /><span>Society settings</span></button>
         </nav>
         <div className="sidebar-footer"><div className="avatar">AM</div><div><strong>Admin Member</strong><small>Treasurer</small></div><Icon name="chevron" /></div>
       </aside>

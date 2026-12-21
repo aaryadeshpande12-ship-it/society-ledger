@@ -21,9 +21,6 @@ button { cursor: pointer; }
 .login-form input { width: 100%; height: 46px; padding: 0 12px; border: 1px solid #dce6e1; border-radius: 7px; outline: 0; color: #314b43; background: #fff; font-size: 13px; font-weight: 400; }
 .login-form input:focus { border-color: #4b9b81; box-shadow: 0 0 0 3px rgba(75,155,129,.12); }
 .login-form input::placeholder { color: #a7b2ae; }
-.password-field { position: relative; }
-.password-field input { padding-right: 58px; }
-.password-field button { position: absolute; top: 0; right: 10px; height: 46px; padding: 0 3px; border: 0; color: #33836c; background: transparent; font-size: 11px; font-weight: 700; }
 .login-submit { width: 100%; min-height: 45px; margin-top: 4px; }
 .login-demo-note { margin: 17px 0 0; padding: 10px 12px; border: 1px solid #f1e4c9; border-radius: 6px; color: #8b6a36; background: #fffaf0; font-size: 10px; line-height: 1.5; }
 .login-footer { color: #9aa8a3; font-size: 10px; }
