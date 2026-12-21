@@ -7,7 +7,7 @@ import mysql from 'mysql2/promise'
 
 const isMainModule = process.argv[1]
   && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
-const requiredEnvironment = ['DB_HOST', 'DB_USER', 'DB_NAME', 'ADMIN_LOGIN_ID', 'ADMIN_PASSWORD']
+const requiredEnvironment = ['DB_HOST', 'DB_USER', 'DB_NAME', 'ADMIN_LOGIN_ID']
 const missingEnvironment = requiredEnvironment.filter((key) => !process.env[key]?.trim())
 
 if (missingEnvironment.length) {
@@ -18,8 +18,6 @@ if (missingEnvironment.length) {
 
 const databaseName = process.env.DB_NAME.trim()
 const adminLoginId = process.env.ADMIN_LOGIN_ID.trim().toLowerCase()
-const adminPassword = process.env.ADMIN_PASSWORD
-let adminPasswordHash = createHash('sha256').update(adminPassword).digest('hex')
 const isLoopbackDatabase = ['127.0.0.1', 'localhost', '::1'].includes(process.env.DB_HOST.toLowerCase())
 
 const pool = mysql.createPool({
@@ -182,7 +180,7 @@ const host = process.env.API_HOST || '0.0.0.0'
 const port = Number(process.env.PORT || process.env.API_PORT || 3001)
 const sessionCookieName = 'society_session'
 const sessionSecret = createHash('sha256')
-  .update(process.env.SESSION_SECRET || `${adminLoginId}:${adminPassword}`)
+  .update(process.env.SESSION_SECRET || adminLoginId)
   .digest()
 const distDirectory = resolve(dirname(fileURLToPath(import.meta.url)), '../dist')
 
@@ -247,31 +245,17 @@ const credentialsMatch = (received, expected) => {
   return timingSafeEqual(receivedDigest, expectedDigest)
 }
 
-const passwordMatchesHash = (received, expectedHash) => {
-  const receivedHash = createHash('sha256').update(received).digest()
-  let expectedDigest
-  try {
-    expectedDigest = Buffer.from(expectedHash, 'hex')
-  } catch {
-    return false
-  }
-  return receivedHash.length === expectedDigest.length
-    && timingSafeEqual(receivedHash, expectedDigest)
-}
-
 app.get('/api/session', (request, response) => {
   response.json({ authenticated: hasValidSession(request) })
 })
 
 app.post('/api/login', (request, response) => {
-  const { loginId, password } = request.body || {}
+  const { loginId } = request.body || {}
   const receivedLoginId = typeof loginId === 'string' ? loginId.trim().toLowerCase() : ''
-  const receivedPassword = typeof password === 'string' ? password : ''
   const loginIdMatches = credentialsMatch(receivedLoginId, adminLoginId)
-  const passwordMatches = passwordMatchesHash(receivedPassword, adminPasswordHash)
 
-  if (!loginIdMatches || !passwordMatches) {
-    response.status(401).json({ error: 'The login ID or password is incorrect.' })
+  if (!loginIdMatches) {
+    response.status(401).json({ error: 'The login ID is incorrect.' })
     return
   }
 
@@ -281,38 +265,6 @@ app.post('/api/login', (request, response) => {
     `${sessionCookieName}=${token}; ${sessionCookieAttributes(request)}`,
   )
   response.json({ authenticated: true })
-})
-
-app.post('/api/change-password', requireAuthentication, async (request, response, next) => {
-  const { currentPassword, newPassword } = request.body || {}
-  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
-    response.status(400).json({ error: 'Current password and new password are required.' })
-    return
-  }
-  if (!passwordMatchesHash(currentPassword, adminPasswordHash)) {
-    response.status(401).json({ error: 'The current password is incorrect.' })
-    return
-  }
-  if (newPassword.length < 8) {
-    response.status(400).json({ error: 'The new password must be at least 8 characters.' })
-    return
-  }
-  if (newPassword === currentPassword) {
-    response.status(400).json({ error: 'The new password must be different from the current password.' })
-    return
-  }
-
-  try {
-    const nextPasswordHash = createHash('sha256').update(newPassword).digest('hex')
-    await pool.execute(
-      'UPDATE society_credentials SET password_hash = ? WHERE id = 1',
-      [nextPasswordHash],
-    )
-    adminPasswordHash = nextPasswordHash
-    response.json({ changed: true })
-  } catch (error) {
-    next(error)
-  }
 })
 
 app.post('/api/logout', (request, response) => {
@@ -398,24 +350,6 @@ try {
         ON UPDATE CURRENT_TIMESTAMP
     )`,
   )
-  await pool.execute(
-    `CREATE TABLE IF NOT EXISTS society_credentials (
-      id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
-      password_hash CHAR(64) NOT NULL,
-      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-        ON UPDATE CURRENT_TIMESTAMP
-    )`,
-  )
-  await pool.execute(
-    'INSERT IGNORE INTO society_credentials (id, password_hash) VALUES (1, ?)',
-    [adminPasswordHash],
-  )
-  const [credentialRows] = await pool.execute(
-    'SELECT password_hash FROM society_credentials WHERE id = 1',
-  )
-  if (credentialRows[0]?.password_hash) {
-    adminPasswordHash = String(credentialRows[0].password_hash)
-  }
   await pool.execute(
     `CREATE TABLE IF NOT EXISTS residents (
         id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,

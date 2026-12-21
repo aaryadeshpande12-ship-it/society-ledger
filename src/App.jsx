@@ -294,7 +294,6 @@ function Modal({ title, children, onClose, wide = false }) {
 }
 
 function LoginPage({ onAuthenticated, sessionError }) {
-  const [showPassword, setShowPassword] = useState(false)
   const [loginError, setLoginError] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
   const submitLogin = async (event) => {
@@ -308,7 +307,6 @@ function LoginPage({ onAuthenticated, sessionError }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           loginId: formData.get('loginId'),
-          password: formData.get('password'),
         }),
       })
       const result = await readApiJson(response)
@@ -334,16 +332,10 @@ function LoginPage({ onAuthenticated, sessionError }) {
           <p className="login-intro">Sign in to manage society records and payments.</p>
           <form className="login-form" onSubmit={submitLogin}>
             <label>Email address<input type="email" name="loginId" autoComplete="username" defaultValue="h.ujwalterraces@gmail.com" readOnly required /></label>
-            <label>Password
-              <span className="password-field">
-                <input type={showPassword ? 'text' : 'password'} name="password" autoComplete="current-password" placeholder="Enter your password" required />
-                <button type="button" onClick={() => setShowPassword((visible) => !visible)}>{showPassword ? 'Hide' : 'Show'}</button>
-              </span>
-            </label>
             {(sessionError || loginError) && <p className="form-error" role="alert">{loginError || sessionError}</p>}
             <button type="submit" className="button button-primary login-submit" disabled={isSubmitting}>{isSubmitting ? 'Signing in…' : 'Sign in'}</button>
           </form>
-          <p className="login-demo-note">Sign-in is verified by the society API. Sessions have no time-based expiry.</p>
+          <p className="login-demo-note">Sign-in is verified by the society API.</p>
         </div>
         <footer className="login-footer">Ujjwal Terraces · Society management</footer>
       </section>
@@ -658,8 +650,6 @@ function App() {
         <nav>
           <p className="nav-label">WORKSPACE</p>
           {nav.map(([label, icon]) => <button key={label} className={page === label ? 'nav-item active' : 'nav-item'} onClick={() => { setPage(label); setMenuOpen(false) }}><Icon name={icon} /><span>{label}</span></button>)}
-          <p className="nav-label nav-spacer">SETTINGS</p>
-          <button className="nav-item" onClick={() => setModal({ type: 'change-password' })}><Icon name="settings" /><span>Society settings</span></button>
         </nav>
         <div className="sidebar-footer"><div className="avatar">AM</div><div><strong>Admin Member</strong><small>Treasurer</small></div><Icon name="chevron" /></div>
       </aside>
@@ -694,7 +684,6 @@ function App() {
       {modal?.type === 'receipt' && <ReceiptEditor resident={modal.resident} residents={residents} residentProfiles={residentProfiles} transactions={transactions} onClose={() => setModal(null)} onSave={saveReceipt} />}
       {modal?.type === 'voucher-editor' && <VoucherEditor transactions={transactions} onClose={() => setModal(null)} onSave={saveExpense} />}
       {modal?.type === 'voucher-preview' && <VoucherPreviewModal voucher={modal.voucher} onClose={() => setModal(null)} />}
-      {modal?.type === 'change-password' && <ChangePasswordModal onClose={() => setModal(null)} onChanged={() => { setModal(null); setToast('Password changed successfully.') }} />}
       {modal?.type === 'resident-details' && <ResidentDetailsModal resident={modal.resident} profile={residentProfiles[modal.resident.id] || emptyResidentProfile} transactions={transactions} maintenanceLedger={maintenanceLedger[modal.resident.id] || {}} onSaveMaintenance={(entries) => saveMaintenanceLedger(modal.resident.id, entries)} onClose={() => setModal(null)} onRecord={() => openPayment(modal.resident)} onEdit={() => setModal({ type: 'resident-form', resident: modal.resident, returnToDetails: true })} onViewReceipt={(receipt) => setModal({ type: 'saved-receipt', receipt, resident: modal.resident })} />}
       {modal?.type === 'resident-form' && <ResidentFormModal resident={modal.resident} profile={modal.resident ? residentProfiles[modal.resident.id] || emptyResidentProfile : emptyResidentProfile} residents={residents} onClose={() => setModal(modal.returnToDetails ? { type: 'resident-details', resident: modal.resident } : null)} onSave={saveResident} />}
       {modal?.type === 'saved-receipt' && <SavedReceiptModal receipt={modal.receipt} onClose={() => setModal({ type: 'resident-details', resident: modal.resident })} />}
@@ -740,54 +729,6 @@ function Residents({ residents, allResidents, query, setQuery, onRecord, onView,
     <section className="page-heading"><div><p className="eyebrow">MEMBER DIRECTORY</p><h1>Residents & maintenance</h1><p className="subheading">Track monthly dues and payment history for every home.</p></div><div className="heading-actions">{editingNames ? <><button className="button button-secondary" onClick={cancelEditingNames}>Cancel</button><button className="button button-primary" onClick={saveNames} disabled={!namesAreValid}>Save names</button></> : <><button className="button button-secondary" onClick={startEditingNames}>Edit names</button><button className="button button-primary" onClick={onAdd}><Icon name="plus" /> Add resident</button></>}</div></section>
     <section className="panel directory-panel"><div className="directory-toolbar"><div className="search-box"><Icon name="search" size={21} /><input placeholder="Search resident or flat number" value={query} onChange={(event) => setQuery(event.target.value)} /></div><button className="button button-secondary"><Icon name="filter" /> Filter status</button></div><div className="responsive-table"><table><thead><tr><th>Resident</th><th>Flat</th><th>Monthly due</th><th>Paid this month</th><th>Balance</th><th>Status</th><th>Actions</th></tr></thead><tbody>{residents.map((resident) => <tr key={resident.id}><td><div className="resident-cell"><div className="resident-avatar">{(editingNames ? nameDrafts[resident.id] : resident.name).split(' ').map((word) => word[0]).join('')}</div><div>{editingNames ? <input className="resident-name-input" aria-label={`Resident name for ${resident.unit}`} value={nameDrafts[resident.id] ?? ''} onChange={(event) => setNameDrafts((previous) => ({ ...previous, [resident.id]: event.target.value }))} /> : <button className="resident-name" onClick={() => onView(resident)}>{resident.name}</button>}{isLateFeeDue(resident) ? <small className="late-fee-indicator">₹100 late fee due</small> : <small>{resident.phone}</small>}</div></div></td><td>{resident.unit}</td><td>{formatMoney(resident.due)}</td><td className="positive">{formatMoney(resident.paid)}</td><td className={getMaintenanceBalance(resident) ? 'negative-text' : ''}>{formatMoney(getMaintenanceBalance(resident))}</td><td><StatusPill resident={resident} /></td><td><div className="resident-actions">{getMaintenanceBalance(resident) > 0 && <button className="small-button" onClick={() => onRecord(resident)}>Record payment</button>}{!editingNames && <button className="small-button delete-resident-button" onClick={() => onDelete(resident)}>Delete</button>}</div></td></tr>)}</tbody></table></div>{!residents.length && <div className="empty-state">No residents match “{query}”.</div>}</section>
   </>
-}
-
-function ChangePasswordModal({ onClose, onChanged }) {
-  const [error, setError] = useState('')
-  const [isSubmitting, setIsSubmitting] = useState(false)
-
-  const submitChangePassword = async (event) => {
-    event.preventDefault()
-    const form = new FormData(event.currentTarget)
-    const currentPassword = String(form.get('currentPassword') || '')
-    const newPassword = String(form.get('newPassword') || '')
-    const confirmPassword = String(form.get('confirmPassword') || '')
-
-    if (newPassword !== confirmPassword) {
-      setError('New password and confirmation do not match.')
-      return
-    }
-    setIsSubmitting(true)
-    setError('')
-    try {
-      const response = await fetch('/api/change-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ currentPassword, newPassword }),
-      })
-      const result = await readApiJson(response)
-      if (!response.ok) throw new Error(result.error || 'Could not change password.')
-      onChanged()
-    } catch (changeError) {
-      setError(changeError.message)
-    } finally {
-      setIsSubmitting(false)
-    }
-  }
-
-  return (
-    <Modal title="Change password" onClose={onClose}>
-      <form className="resident-form" onSubmit={submitChangePassword}>
-        <div className="form-row">
-          <label>Current password<input type="password" name="currentPassword" autoComplete="current-password" required /></label>
-          <label>New password<input type="password" name="newPassword" autoComplete="new-password" minLength={8} required /></label>
-        </div>
-        <label>Confirm new password<input type="password" name="confirmPassword" autoComplete="new-password" minLength={8} required /></label>
-        {error && <p className="form-error" role="alert">{error}</p>}
-        <div className="resident-form-actions"><button type="button" className="button button-secondary" onClick={onClose}>Cancel</button><button type="submit" className="button button-primary" disabled={isSubmitting}>{isSubmitting ? 'Changing…' : 'Change password'}</button></div>
-      </form>
-    </Modal>
-  )
 }
 
 function ResidentFormModal({ resident, profile, residents, onClose, onSave }) {

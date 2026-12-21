@@ -16,6 +16,4 @@ Maintenance is due through the 11th. Starting on the 12th, an unpaid resident re
 
 Resident profiles include a co-owner phone number. Monthly maintenance ledger debit details start blank for manual entry; saved entries are retained when editing, and empty rows can be left blank.
 
-The app-state row also stores app fields that do not fit the existing relational tables. Sign-in requires `ADMIN_LOGIN_ID` and `ADMIN_PASSWORD` from the private `.env` file; the state API is protected by an HTTP-only local session with no time-based expiry. The session remains until the browser ends it, the user signs out, or the configured credentials/session secret changes. Do not reuse the `.env` credentials elsewhere. This single-user local-development setup is not intended for concurrent users or production deployment.
-
-The password can be changed from Society settings in the app. `ADMIN_PASSWORD` initializes the stored credential only when no password has been configured in the database; later password changes persist in MySQL and are not rewritten to `.env`.
+The app-state row also stores app fields that do not fit the existing relational tables. Sign-in requires the `ADMIN_LOGIN_ID` from the private `.env` file and does not require a password; the state API is protected by an HTTP-only local session with no time-based expiry. The session remains until the browser ends it, the user signs out, or the configured login ID/session secret changes. This single-user local-development setup is not intended for concurrent users or production deployment.
