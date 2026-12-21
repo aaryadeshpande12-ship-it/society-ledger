@@ -3,11 +3,13 @@ import societyLogoData from './assets/society-logo.png?inline'
 
 const storageKey = 'society-ledger-v1'
 const letterheadStorageKey = 'society-letterhead-v1'
+const hasApiBackend = Boolean((import.meta.env.VITE_API_URL || '').trim())
+  || (typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname))
 const apiUrl = (path) => {
   const apiBase = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '')
   if (apiBase) return `${apiBase}${path}`
-  if (typeof window !== 'undefined' && window.location.hostname.endsWith('.github.io')) {
-    throw new Error('The society API URL is not configured for GitHub Pages.')
+  if (!hasApiBackend) {
+    throw new Error('The society API is not configured for this static deployment.')
   }
   return path
 }
@@ -257,6 +259,7 @@ const loadData = () => {
 }
 
 const writeAppData = async (data) => {
+  if (!hasApiBackend) return
   const response = await fetch(apiUrl('/api/state'), {
     method: 'PUT',
     credentials: 'include',
@@ -316,6 +319,11 @@ function LoginPage({ onAuthenticated, sessionError }) {
     setIsSubmitting(true)
     const formData = new FormData(event.currentTarget)
     try {
+      if (!hasApiBackend) {
+        sessionStorage.setItem('society-static-session', 'true')
+        onAuthenticated()
+        return
+      }
       const response = await fetch(apiUrl('/api/login'), {
         method: 'POST',
         credentials: 'include',
@@ -389,6 +397,10 @@ function App() {
   useEffect(() => {
     let active = true
     const restoreSession = async () => {
+      if (!hasApiBackend) {
+        if (active && sessionStorage.getItem('society-static-session') === 'true') setIsSignedIn(true)
+        return
+      }
       try {
         const response = await fetch(apiUrl('/api/session'), { credentials: 'include' })
         const result = await readApiJson(response)
@@ -409,6 +421,11 @@ function App() {
     if (!isSignedIn) return undefined
     let active = true
     const connect = async () => {
+      if (!hasApiBackend) {
+        setDatabaseError('')
+        setDatabaseStatus('ready')
+        return undefined
+      }
       try {
         const response = await fetch(apiUrl('/api/state'), { credentials: 'include' })
         const result = await readApiJson(response)
@@ -465,6 +482,11 @@ function App() {
   }
 
   const signOut = async () => {
+    if (!hasApiBackend) {
+      sessionStorage.removeItem('society-static-session')
+      setIsSignedIn(false)
+      return
+    }
     try {
       const response = await fetch(apiUrl('/api/logout'), { method: 'POST', credentials: 'include' })
       const result = await readApiJson(response)
